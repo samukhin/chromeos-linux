@@ -384,8 +384,9 @@ patch_sym "IsSystemBlurEnabled (always true, blur on any RAM)" \
   ' chromeos::features::IsSystemBlurEnabled\(\)' "55" "b801000000c3"
 
 # --- keyboard layout engine (RU/EN quick-settings chip drives typing) -------
-# OzonePlatformX11::InitializeUI registers StubKeyboardLayoutEngine, whose
-# Lookup always falls back to the hardcoded US layout, and the input
+# OzonePlatformX11::InitializeUI registers a keyboard layout engine whose
+# Lookup always falls back to the hardcoded US layout (StubKeyboardLayoutEngine
+# on older snapshots, X11KeyboardLayoutEngine on this one), and the input
 # controller's SetCurrentLayoutByName is a no-op stub — switching RU/EN in
 # Ash quick settings only moved the tray indicator. Mirror OzonePlatformDrm:
 # build an XkbEvdevCodes converter plus a real XkbKeyboardLayoutEngine in
@@ -401,13 +402,14 @@ engine_alloc_site=$(( ui_va + 0x1af ))
 engine_site=$(( ui_va + 0x1b8 ))
 
 # new[] size for the combined block: XkbKeyboardLayoutEngine (0xc8, same as
-# the DRM platform) + XkbEvdevCodes (0x10) = 0xd8, was 0x20. Site: the
-# immediate of `mov $0x20,%edi` feeding that new[] call (the
-# StubKeyboardLayoutEngine allocation).
+# the DRM platform) + XkbEvdevCodes (0x10) = 0xd8, was 0x20 (the
+# StubKeyboardLayoutEngine allocation) and is 0x58 on this snapshot (the
+# X11KeyboardLayoutEngine allocation). Site: the immediate of
+# `mov $<size>,%edi` feeding that new[] call.
 patch_va "OzonePlatformX11::InitializeUI (engine block alloc 0xd8)" \
-  "$engine_alloc_site" "20" "d8"
+  "$engine_alloc_site" "58" "d8"
 
-# Replace the StubKeyboardLayoutEngine construction with a real Xkb engine
+# Replace the keyboard engine construction with a real Xkb engine
 # (XkbEvdevCodes converter at +0xc8, then XkbKeyboardLayoutEngine) stored to
 # 0x20(%rbx), falling through into the existing SetKeyboardLayoutEngine
 # call. The site must start where rax still holds the fresh block and the 37
@@ -417,12 +419,18 @@ patch_va "OzonePlatformX11::InitializeUI (engine block alloc 0xd8)" \
 # snapshot bump.
 evdev_va=$(sym_va ' t ui::XkbEvdevCodes::XkbEvdevCodes\(\)')
 kbengine_va=$(sym_va ' t ui::XkbKeyboardLayoutEngine::XkbKeyboardLayoutEngine\(ui::XkbKeyCodeConverter const&\)')
-stubcstr_va=$(sym_va ' t ui::StubKeyboardLayoutEngine::StubKeyboardLayoutEngine\(')
+# The pristine site calls whichever engine the platform currently builds:
+# X11KeyboardLayoutEngine since this snapshot, StubKeyboardLayoutEngine
+# before it. Pick the symbol that exists, so expected still pins the real
+# call target instead of a stale one.
+engine_ctor_va=$(sym_va ' t ui::X11KeyboardLayoutEngine::X11KeyboardLayoutEngine\(\)' soft)
+[ -n "$engine_ctor_va" ] ||
+  engine_ctor_va=$(sym_va ' t ui::StubKeyboardLayoutEngine::StubKeyboardLayoutEngine\(')
 # expected = the pristine bytes of the site, with its one address-dependent
-# field — the `call StubKeyboardLayoutEngine ctor` at site+6 — derived from
-# the constructor symbol instead of pasted: that rel32 moves on every
-# snapshot bump even when the site itself does not.
-engine_expected="4989c64889c7e8$(le_hex $(( stubcstr_va - engine_site - 11 )) 4)488b43204c8973204885c0740d488b084889c7ff51084c8b7320"
+# field — the `call <engine> ctor` at site+6 — derived from the constructor
+# symbol instead of pasted: that rel32 moves on every snapshot bump even
+# when the site itself does not.
+engine_expected="4989c64889c7e8$(le_hex $(( engine_ctor_va - engine_site - 11 )) 4)488b43204c8973204885c0740d488b084889c7ff51084c8b7320"
 patch_va "OzonePlatformX11::InitializeUI (real Xkb engine)" \
   "$engine_site" \
   "$engine_expected" \
@@ -523,14 +531,15 @@ patch_va "GetNativePixmapSupportType (kX11Pixmap)" \
 # 3) In NativePixmapEGLX11Binding::Create an inlined gl::IsFormatSupported
 #    rejects kBGRX_8888 ("je -> 'format is unsupported'" VLOG, silent in the
 #    release log). NOP the branch — the caller vetted the format in patch 1.
-#    Site: the `je` right after `call gl::IsFormatSupported` (Create+0x6e).
+#    Site: the `je` right after `call gl::IsFormatSupported` (Create+0xca
+#    here; it was +0x6e on the previous snapshot).
 #    expected = 0f 84 <rel32>: the displacement is a within-function
 #    distance to the VLOG block — no symbol to derive it from, so it stays a
 #    pinned number like the jnes below. The payload is 6 nops and does not
 #    depend on it; if a snapshot moves the target, refresh create_skip from
 #    the patch report and leave create_site alone unless the `je` itself
 #    moves.
-create_site=$((0x6e))
+create_site=$((0xca))
 create_skip=$((0xce))
 patch_sym "NativePixmapEGLX11Binding::Create (drop BGRX check)" \
   ' t ui::NativePixmapEGLX11Binding::Create\(' \
