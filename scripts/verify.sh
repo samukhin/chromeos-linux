@@ -193,14 +193,14 @@ if [ -e "$ASH_ROOT/dist/chrome/chrome" ]; then
     check_patch "GetNativePixmapSupportType -> kX11Pixmap" \
       ' t ui::\(anonymous namespace\)::GetNativePixmapSupportType\(\)' \
       0 b802000000c3
-    # Patch 3: six NOPs over the `je` — Create+0x6e, right after the
+    # Patch 3: six NOPs over the `je` — Create+0xca, right after the
     # call gl::IsFormatSupported. The offset mirrors the pin in
     # build-chrome.sh and the bytes are its payload: both scripts get
     # updated together, and catching that they drifted apart is exactly
     # what verify is for.
     check_patch "NativePixmapEGLX11Binding::Create -> BGRX check dropped" \
       ' t ui::NativePixmapEGLX11Binding::Create\(' \
-      0x6e 909090909090
+      0xca 909090909090
 
     # --- GPU: exo dmabuf format table -------------------------------------
     pop_va=$(sym_va ' t gpu::gles2::PopulateMappableDrmFormatsForExo\(')

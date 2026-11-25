@@ -427,14 +427,15 @@ patch_va "GetNativePixmapSupportType (kX11Pixmap)" \
 # 3) In NativePixmapEGLX11Binding::Create an inlined gl::IsFormatSupported
 #    rejects kBGRX_8888 ("je -> 'format is unsupported'" VLOG, silent in the
 #    release log). NOP the branch — the caller vetted the format in patch 1.
-#    Site: the `je` right after `call gl::IsFormatSupported` (Create+0x6e).
+#    Site: the `je` right after `call gl::IsFormatSupported` (Create+0xca
+#    here; it was +0x6e on the previous snapshot).
 #    expected = 0f 84 <rel32>: the displacement is a within-function
 #    distance to the VLOG block — no symbol to derive it from, so it stays a
 #    pinned number like the jnes below. The payload is 6 nops and does not
 #    depend on it; if a snapshot moves the target, refresh create_skip from
 #    the patch report and leave create_site alone unless the `je` itself
 #    moves.
-create_site=$((0x6e))
+create_site=$((0xca))
 create_skip=$((0xce))
 patch_sym "NativePixmapEGLX11Binding::Create (drop BGRX check)" \
   ' t ui::NativePixmapEGLX11Binding::Create\(' \
