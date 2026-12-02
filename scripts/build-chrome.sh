@@ -325,18 +325,21 @@ esac
 # the new bytes, the nearest symbol and the disassembly, so updating is
 # mechanical.
 
-# Site = Init+0xd: `jne <rel8>` — right after `cmpb $1,0x21(this)` — skips
+# Site = Init+0x10: `jne <rel8>` — right after `cmpb $1,0x21(this)` — skips
 # the native display config; the patch makes that skip unconditional. The
-# rel8 is a within-function distance: no symbol to derive it from, so it
-# stays a pinned pristine byte (the fixed `mov %rdi,%rbx; cmpb` behind it
-# is pinned too). The payload's 5-byte jmp replaces the 2-byte jne and
-# must land on the same target, so its displacement is computed from that
-# one number (rel8 - 3): expected and payload cannot drift apart.
+# prologue grew by 3 bytes on this snapshot (`and $1,%dl; mov %dl,0x20(this)`
+# before the compare), so the site moved from +0xd to +0x10; the expected
+# bytes themselves are unchanged. The rel8 is a within-function distance: no
+# symbol to derive it from, so it stays a pinned pristine byte (the fixed
+# `mov %rdi,%rbx; cmpb` behind it is pinned too). The payload's 5-byte jmp
+# replaces the 2-byte jne and must land on the same target, so its
+# displacement is computed from that one number (rel8 - 3): expected and
+# payload cannot drift apart.
 init_skip=$((0x47))  # jne displacement, pinned for the current snapshot
 patch_sym "DisplayConfigurator::Init (skip native display config)" \
   ' display::DisplayConfigurator::Init\(std::__Cr::unique_ptr<display::NativeDisplayDelegate' \
   "75$(le_hex "$init_skip" 1)4889fb80bf" \
-  "e9$(le_hex $(( init_skip - 3 )) 4)9090" 0xd
+  "e9$(le_hex $(( init_skip - 3 )) 4)9090" 0x10
 
 # WaylandDmabufFeedbackManager: the patch that used to live here zeroed the
 # version field at this+8 and skipped the gpu::Capabilities probe that fills
@@ -396,10 +399,12 @@ patch_sym "IsSystemBlurEnabled (always true, blur on any RAM)" \
 ui_va=$(sym_va ' t ui::\(anonymous namespace\)::OzonePlatformX11::InitializeUI\(')
 
 # Both sites are symbol+constant, so they live here and move with the function
-# on a snapshot bump: the new[] immediate (+0x1af) and the construction site
-# (+0x1b8) that follows it.
-engine_alloc_site=$(( ui_va + 0x1af ))
-engine_site=$(( ui_va + 0x1b8 ))
+# on a snapshot bump: the new[] immediate (+0x2a4) and the construction site
+# (+0x2ad) that follows it. They moved from +0x1af/+0x1b8 on this snapshot:
+# the engine is now stored in the 0x60 slot (was 0x20), and the surrounding
+# block grew by 0xf5 bytes.
+engine_alloc_site=$(( ui_va + 0x2a4 ))
+engine_site=$(( ui_va + 0x2ad ))
 
 # new[] size for the combined block: XkbKeyboardLayoutEngine (0xc8, same as
 # the DRM platform) + XkbEvdevCodes (0x10) = 0xd8, was 0x20 (the
@@ -411,12 +416,12 @@ patch_va "OzonePlatformX11::InitializeUI (engine block alloc 0xd8)" \
 
 # Replace the keyboard engine construction with a real Xkb engine
 # (XkbEvdevCodes converter at +0xc8, then XkbKeyboardLayoutEngine) stored to
-# 0x20(%rbx), falling through into the existing SetKeyboardLayoutEngine
-# call. The site must start where rax still holds the fresh block and the 37
-# payload bytes must end exactly on the original `mov %r14,%rdi` —
-# InitializeUI+0x1b8 here. Both call displacements are derived from the
-# constructor symbols, never pasted: a dumped blob goes stale on every
-# snapshot bump.
+# 0x60(%rbx), falling through into the existing `mov %r14,%rdi` +
+# SetKeyboardLayoutEngine call. The site must start where rax still holds the
+# fresh block and the 34 payload bytes must end exactly on that original
+# `mov %r14,%rdi` — InitializeUI+0x2ad here. Both call displacements are
+# derived from the constructor symbols, never pasted: a dumped blob goes
+# stale on every snapshot bump.
 evdev_va=$(sym_va ' t ui::XkbEvdevCodes::XkbEvdevCodes\(\)')
 kbengine_va=$(sym_va ' t ui::XkbKeyboardLayoutEngine::XkbKeyboardLayoutEngine\(ui::XkbKeyCodeConverter const&\)')
 # The pristine site calls whichever engine the platform currently builds:
@@ -430,11 +435,11 @@ engine_ctor_va=$(sym_va ' t ui::X11KeyboardLayoutEngine::X11KeyboardLayoutEngine
 # field — the `call <engine> ctor` at site+6 — derived from the constructor
 # symbol instead of pasted: that rel32 moves on every snapshot bump even
 # when the site itself does not.
-engine_expected="4989c64889c7e8$(le_hex $(( engine_ctor_va - engine_site - 11 )) 4)488b43204c8973204885c0740d488b084889c7ff51084c8b7320"
+engine_expected="4989c64889c7e8$(le_hex $(( engine_ctor_va - engine_site - 11 )) 4)488b7b604c8973604885ff740a488b07ff50084c8b7360"
 patch_va "OzonePlatformX11::InitializeUI (real Xkb engine)" \
   "$engine_site" \
   "$engine_expected" \
-  "488db8c80000004989c6e8$(rel32_hex "$evdev_va" $((engine_site + 15)))4c89f7498db6c8000000e8$(rel32_hex "$kbengine_va" $((engine_site + 30)))4c8973204c89f7"
+  "488db8c80000004989c6e8$(rel32_hex "$evdev_va" $((engine_site + 15)))4c89f7498db6c8000000e8$(rel32_hex "$kbengine_va" $((engine_site + 30)))4c897360"
 
 # The X11 InitializeUI patch above replaced the stub's construction, so
 # StubKeyboardLayoutEngine::Lookup is never invoked (we run only the X11
