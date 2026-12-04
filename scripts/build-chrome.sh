@@ -105,6 +105,20 @@ sym_va() {
   printf '%s' "$out"
 }
 
+# End of a symbol (address + nm's size field). Used to bound objdump-based
+# instruction anchors so a look-alike in a neighbouring function cannot be
+# mistaken for the patch site.
+sym_end() {
+  local pattern=$1 mode=${2:-strict} va size
+  va=$(sym_va "$pattern" "$mode") || return 0
+  [ -n "$va" ] || return 0
+  size=$(SYM_PATTERN="$pattern" \
+         awk '$0 ~ ENVIRON["SYM_PATTERN"] && !found { print $2; found = 1 }' \
+         "$NM_CACHE")
+  [ -n "$size" ] || { fail_or_warn "$mode" "symbol has no size: $pattern"; return 0; }
+  printf '0x%x' $(( va + 0x$size ))
+}
+
 # Nearest symbol at or before <va> — one pass, best address wins, no sort.
 nearest_sym() { # <va> -> "name (+N bytes into it)"
   awk -v va="$1" 'BEGIN { best = -1 }
@@ -427,19 +441,26 @@ patch_va "GetNativePixmapSupportType (kX11Pixmap)" \
 # 3) In NativePixmapEGLX11Binding::Create an inlined gl::IsFormatSupported
 #    rejects kBGRX_8888 ("je -> 'format is unsupported'" VLOG, silent in the
 #    release log). NOP the branch — the caller vetted the format in patch 1.
-#    Site: the `je` right after `call gl::IsFormatSupported` (Create+0xca
-#    here; it was +0x6e on the previous snapshot).
-#    expected = 0f 84 <rel32>: the displacement is a within-function
-#    distance to the VLOG block — no symbol to derive it from, so it stays a
-#    pinned number like the jnes below. The payload is 6 nops and does not
-#    depend on it; if a snapshot moves the target, refresh create_skip from
-#    the patch report and leave create_site alone unless the `je` itself
-#    moves.
-create_site=$((0xca))
-create_skip=$((0xce))
-patch_sym "NativePixmapEGLX11Binding::Create (drop BGRX check)" \
-  ' t ui::NativePixmapEGLX11Binding::Create\(' \
-  "0f84$(le_hex "$create_skip" 4)" "909090909090" "$create_site"
+#    Anchor by the direct call to gl::IsFormatSupported inside Create: the
+#    site is the `je` after `test %al,%al`, i.e. call+7. The branch
+#    displacement is irrelevant (6 NOPs overwrite it), so it is not pinned at
+#    all — a moved VLOG block no longer needs a create_skip refresh.
+create_sym=' t ui::NativePixmapEGLX11Binding::Create\('
+isformat_va=$(sym_va ' t gl::\(anonymous namespace\)::IsFormatSupported\(')
+create_va=$(sym_va "$create_sym")
+create_end=$(sym_end "$create_sym")
+create_call=$(find_unique_va find_call_va \
+  "$CHROME" "$create_va" "$create_end" "$isformat_va") ||
+  die "NativePixmapEGLX11Binding::Create: no unique call to gl::IsFormatSupported"
+create_call_off=$(va2off "$create_call") ||
+  die "NativePixmapEGLX11Binding::Create: call VA 0x$(printf %x "$create_call") is not mapped"
+[ "$(read_hex_at "$CHROME" "$(( create_call_off + 5 ))" 2)" = "84c0" ] ||
+  die "NativePixmapEGLX11Binding::Create: call IsFormatSupported is not followed by test %al,%al"
+create_site=$(( create_call + 7 ))
+create_off=$(va2off "$create_site") ||
+  die "NativePixmapEGLX11Binding::Create: site VA 0x$(printf %x "$create_site") is not mapped"
+verify_and_patch "NativePixmapEGLX11Binding::Create (drop BGRX check)" \
+  "$create_off" "0f84" "909090909090"
 
 # 4) exo must not advertise RGB-order dmabuf formats (AB24/XB24/AB30/AB4H).
 #    Ash imports every client dmabuf through the X11-pixmap path (patch 2),
@@ -471,18 +492,35 @@ patch_va "exo dmabuf candidates (RGBA_8888 -> BGRA_8888)" \
   "$(( sif_blob + 8 ))" "0100000000000000" "0100000002000000"
 patch_va "exo dmabuf candidates (RGBX_8888 -> BGRX_8888)" \
   "$(( sif_blob + 16 ))" "010000000a000000" "010000000b000000"
-# Both jne sites are function+0x81 / +0xd0. The patch swaps each 2-byte jne
-# for a 2-byte jmp with the SAME displacement (same length, same target), so
-# one pinned number per site feeds expected and payload — a layout drift is a
-# one-number fix and cannot leave the two sides pointing at different targets.
-f16_skip=$((0x13))   # jne displacement, pinned for the current snapshot
-ab30_skip=$((0x13))
-patch_va "exo dmabuf candidates (skip RGBA_F16)" \
-  "$(( pop_va + 0x81 ))" \
-  "75$(le_hex "$f16_skip" 1)" "eb$(le_hex "$f16_skip" 1)"
-patch_va "exo dmabuf candidates (skip RGBA_1010102)" \
-  "$(( pop_va + 0xd0 ))" \
-  "75$(le_hex "$ab30_skip" 1)" "eb$(le_hex "$ab30_skip" 1)"
+# Both jne sites guard the `lea` of a specific format. Anchor each branch by
+# that lea (the jne is the 2-byte instruction immediately before it), then
+# swap 75 -> eb while reusing the pristine rel8 from the binary. Same length,
+# same target, and no function+0xNN or skip constant to refresh.
+pop_end=$(sym_end ' t gpu::gles2::PopulateMappableDrmFormatsForExo\(')
+f16_fmt_va=$(sym_va ' r viz::SinglePlaneFormat::kRGBA_F16$')
+ab30_fmt_va=$(sym_va ' r viz::SinglePlaneFormat::kRGBA_1010102$')
+f16_lea=$(find_unique_va find_lea_to_va \
+  "$CHROME" "$pop_va" "$pop_end" "$f16_fmt_va") ||
+  die "exo dmabuf candidates: no unique lea to kRGBA_F16"
+ab30_lea=$(find_unique_va find_lea_to_va \
+  "$CHROME" "$pop_va" "$pop_end" "$ab30_fmt_va") ||
+  die "exo dmabuf candidates: no unique lea to kRGBA_1010102"
+f16_site=$(( f16_lea - 2 ))
+ab30_site=$(( ab30_lea - 2 ))
+f16_off=$(va2off "$f16_site") ||
+  die "exo dmabuf candidates: RGBA_F16 branch VA is not mapped"
+ab30_off=$(va2off "$ab30_site") ||
+  die "exo dmabuf candidates: RGBA_1010102 branch VA is not mapped"
+f16_rel8=$(read_i8_at "$CHROME" "$(( f16_off + 1 ))") ||
+  die "exo dmabuf candidates: cannot read the RGBA_F16 jne displacement"
+ab30_rel8=$(read_i8_at "$CHROME" "$(( ab30_off + 1 ))") ||
+  die "exo dmabuf candidates: cannot read the RGBA_1010102 jne displacement"
+verify_and_patch "exo dmabuf candidates (skip RGBA_F16)" \
+  "$f16_off" \
+  "75$(le_hex "$f16_rel8" 1)" "eb$(le_hex "$f16_rel8" 1)"
+verify_and_patch "exo dmabuf candidates (skip RGBA_1010102)" \
+  "$ab30_off" \
+  "75$(le_hex "$ab30_rel8" 1)" "eb$(le_hex "$ab30_rel8" 1)"
 
 # --- libminigbm shim (Mesa stand-in) ---------------------------------------
 # Chrome is built against ChromeOS' minigbm, whose usage bits and import type

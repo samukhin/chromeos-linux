@@ -164,8 +164,8 @@ if [ -e "$ASH_ROOT/dist/chrome/chrome" ]; then
     # for every check_patch/sym_va call; the exact pattern is applied later
     # against this small file.
     SYM_CACHE=$(mktemp "${TMPDIR:-/tmp}/ash-verify-syms.XXXXXX")
-    nm -C "$CHROME" | awk '
-      /IsSharedImageFormatSupported|GetNativePixmapSupportType|NativePixmapEGLX11Binding::Create|PopulateMappableDrmFormatsForExo|DisplayConfigurator::Init|RunPendingConfiguration|HasInternalDisplay|ShouldShowInLauncher|MediaSystemAppDelegate|SampleSystemAppDelegate|HelpAppSystemAppDelegate|CameraSystemAppDelegate|ProjectorSystemWebAppDelegate|MallSystemAppDelegate/ { print }
+    nm -C -S "$CHROME" | awk '
+      /IsFormatSupported|IsSharedImageFormatSupported|GetNativePixmapSupportType|NativePixmapEGLX11Binding::Create|PopulateMappableDrmFormatsForExo|SinglePlaneFormat::kRGBA_F16|SinglePlaneFormat::kRGBA_1010102|DisplayConfigurator::Init|RunPendingConfiguration|HasInternalDisplay|ShouldShowInLauncher|MediaSystemAppDelegate|SampleSystemAppDelegate|HelpAppSystemAppDelegate|CameraSystemAppDelegate|ProjectorSystemWebAppDelegate|MallSystemAppDelegate/ { print }
     ' > "$SYM_CACHE" || true
 
     # ENVIRON instead of awk -v: -v would eat the backslashes in \(...\) — the
@@ -175,6 +175,17 @@ if [ -e "$ASH_ROOT/dist/chrome/chrome" ]; then
       SYM_PATTERN="$pattern" awk \
         '!found && $0 ~ ENVIRON["SYM_PATTERN"] { print "0x"$1; found = 1 }' \
         "$SYM_CACHE" || true
+    }
+
+    sym_end() { # <sym-regex> -> 0x... end VA, or empty
+      local pattern=$1 va size
+      va=$(sym_va "$pattern")
+      [ -n "$va" ] || return 1
+      size=$(SYM_PATTERN="$pattern" awk \
+        '!found && $0 ~ ENVIRON["SYM_PATTERN"] { print $2; found = 1 }' \
+        "$SYM_CACHE") || true
+      [ -n "$size" ] || return 1
+      printf '0x%x\n' $(( va + 0x$size ))
     }
 
     check_patch() { # <label> <sym-regex> <extra-offset> <expected-hex>
@@ -193,14 +204,21 @@ if [ -e "$ASH_ROOT/dist/chrome/chrome" ]; then
     check_patch "GetNativePixmapSupportType -> kX11Pixmap" \
       ' t ui::\(anonymous namespace\)::GetNativePixmapSupportType\(\)' \
       0 b802000000c3
-    # Patch 3: six NOPs over the `je` — Create+0xca, right after the
-    # call gl::IsFormatSupported. The offset mirrors the pin in
-    # build-chrome.sh and the bytes are its payload: both scripts get
-    # updated together, and catching that they drifted apart is exactly
-    # what verify is for.
-    check_patch "NativePixmapEGLX11Binding::Create -> BGRX check dropped" \
-      ' t ui::NativePixmapEGLX11Binding::Create\(' \
-      0xca 909090909090
+    # Patch 3: six NOPs over the `je` right after `call gl::IsFormatSupported`.
+    # Locate it the same way build-chrome.sh does: call+7, not a pinned
+    # Create+0xNN.
+    create_va=$(sym_va ' t ui::NativePixmapEGLX11Binding::Create\(')
+    create_end=$(sym_end ' t ui::NativePixmapEGLX11Binding::Create\(') || true
+    isformat_va=$(sym_va ' t gl::\(anonymous namespace\)::IsFormatSupported\(')
+    if [ -z "$create_va" ] || [ -z "$create_end" ] || [ -z "$isformat_va" ]; then
+      fail "NativePixmapEGLX11Binding::Create -> BGRX check dropped: symbol(s) not found"
+    elif ! create_call=$(find_unique_va find_call_va \
+           "$CHROME" "$create_va" "$create_end" "$isformat_va"); then
+      fail "NativePixmapEGLX11Binding::Create -> BGRX check dropped: no unique call to IsFormatSupported"
+    else
+      check_bytes_va "NativePixmapEGLX11Binding::Create -> BGRX check dropped" \
+        "$(( create_call + 7 ))" 909090909090
+    fi
 
     # --- GPU: exo dmabuf format table -------------------------------------
     pop_va=$(sym_va ' t gpu::gles2::PopulateMappableDrmFormatsForExo\(')
@@ -218,12 +236,30 @@ if [ -e "$ASH_ROOT/dist/chrome/chrome" ]; then
         check_bytes_va "exo dmabuf candidates (RGBX_8888 -> BGRX_8888)" \
           "$((sif_blob + 16))" 010000000b000000
       fi
-      # Both jne sites are function+0x81 / +0xd0; the patch turns each
-      # 2-byte jne into an unconditional 2-byte jmp with the same target.
-      check_bytes_va "exo dmabuf candidates (skip RGBA_F16)" \
-        "$((pop_va + 0x81))" eb13
-      check_bytes_va "exo dmabuf candidates (skip RGBA_1010102)" \
-        "$((pop_va + 0xd0))" eb13
+      # The two jne sites are anchored by the `lea` of the format they guard;
+      # the patch turns each 2-byte jne into an unconditional 2-byte jmp with
+      # the same target. Check the opcode at lea-2.
+      pop_end=$(sym_end ' t gpu::gles2::PopulateMappableDrmFormatsForExo\(') || true
+      f16_fmt_va=$(sym_va ' r viz::SinglePlaneFormat::kRGBA_F16$')
+      ab30_fmt_va=$(sym_va ' r viz::SinglePlaneFormat::kRGBA_1010102$')
+      if [ -z "$pop_end" ] || [ -z "$f16_fmt_va" ] || [ -z "$ab30_fmt_va" ]; then
+        fail "exo dmabuf candidates: symbol(s) for jne anchors not found"
+      else
+        if f16_lea=$(find_unique_va find_lea_to_va \
+             "$CHROME" "$pop_va" "$pop_end" "$f16_fmt_va"); then
+          check_bytes_va "exo dmabuf candidates (skip RGBA_F16)" \
+            "$(( f16_lea - 2 ))" eb
+        else
+          fail "exo dmabuf candidates (skip RGBA_F16): no unique lea to kRGBA_F16"
+        fi
+        if ab30_lea=$(find_unique_va find_lea_to_va \
+             "$CHROME" "$pop_va" "$pop_end" "$ab30_fmt_va"); then
+          check_bytes_va "exo dmabuf candidates (skip RGBA_1010102)" \
+            "$(( ab30_lea - 2 ))" eb
+        else
+          fail "exo dmabuf candidates (skip RGBA_1010102): no unique lea to kRGBA_1010102"
+        fi
+      fi
     fi
 
     # --- DRM: the X11 display patches must NOT be applied -----------------
@@ -231,12 +267,24 @@ if [ -e "$ASH_ROOT/dist/chrome/chrome" ]; then
     # DrmNativeDisplayDelegate, ForceInitialConfigure() calls its Initialize(),
     # and the real KMS modeset must run. The X11 build patched both Init and
     # RunPendingConfiguration out; if that survives here the screen stays black.
-    # The pinned bytes are main's snapshot (1749431), not stable_drm's
-    # (1670871): the JNE immediate differs between revisions, so this is
-    # the pristine site main's build script used to overwrite.
-    check_patch "DisplayConfigurator::Init is original (native display config enabled)" \
-      ' display::DisplayConfigurator::Init\(std::__Cr::unique_ptr<display::NativeDisplayDelegate' \
-      0xd 75474889fb80bf
+    # Locate the jne after `cmpb $1,0x21(this)` instead of pinning Init+0xNN:
+    # the prologue and the branch target move between snapshots.
+    init_va=$(sym_va ' display::DisplayConfigurator::Init\(std::__Cr::unique_ptr<display::NativeDisplayDelegate')
+    init_end=$(sym_end ' display::DisplayConfigurator::Init\(std::__Cr::unique_ptr<display::NativeDisplayDelegate') || true
+    if [ -z "$init_va" ] || [ -z "$init_end" ]; then
+      fail "DisplayConfigurator::Init is original: symbol not found"
+    elif ! init_site=$(find_unique_va find_after_insn_va \
+           "$CHROME" "$init_va" "$init_end" 'cmpb.*0x21\(%rdi\)' 'jne'); then
+      fail "DisplayConfigurator::Init is original: no unique jne after cmpb 0x21(%rdi)"
+    else
+      # The X11 branch overwrote this jne with a jmp. Check the conditional
+      # opcode and the instructions behind it, but not the rel8: the branch
+      # target may legitimately move between snapshots.
+      check_bytes_va "DisplayConfigurator::Init is original (conditional skip intact)" \
+        "$init_site" 75
+      check_bytes_va "DisplayConfigurator::Init is original (native display config enabled)" \
+        "$(( init_site + 2 ))" 4889fb80bf
+    fi
     check_patch "RunPendingConfiguration is original (push %rbp)" \
       ' display::DisplayConfigurator::RunPendingConfiguration\(\)' \
       0 55
