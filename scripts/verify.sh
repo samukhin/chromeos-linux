@@ -161,8 +161,8 @@ if [ -e "$ASH_ROOT/dist/chrome/chrome" ]; then
     # for every check_patch/sym_va call; the exact pattern is applied later
     # against this small file.
     SYM_CACHE=$(mktemp "${TMPDIR:-/tmp}/ash-verify-syms.XXXXXX")
-    nm -C "$CHROME" | awk '
-      /IsSharedImageFormatSupported|GetNativePixmapSupportType|NativePixmapEGLX11Binding::Create|PopulateMappableDrmFormatsForExo|OzonePlatformX11::InitializeUI|XkbEvdevCodes::XkbEvdevCodes|XkbKeyboardLayoutEngine::XkbKeyboardLayoutEngine|StubKeyboardLayoutEngine::Lookup|keyboard_layout_engine_|StubInputController::SetCurrentLayoutByName|StubInputController$|ShouldShowInLauncher|MediaSystemAppDelegate|SampleSystemAppDelegate|HelpAppSystemAppDelegate|CameraSystemAppDelegate|ProjectorSystemWebAppDelegate|MallSystemAppDelegate/ { print }
+    nm -C -S "$CHROME" | awk '
+      /IsFormatSupported|IsSharedImageFormatSupported|GetNativePixmapSupportType|NativePixmapEGLX11Binding::Create|PopulateMappableDrmFormatsForExo|SinglePlaneFormat::kRGBA_F16|SinglePlaneFormat::kRGBA_1010102|OzonePlatformX11::InitializeUI|X11KeyboardLayoutEngine::X11KeyboardLayoutEngine|XkbEvdevCodes::XkbEvdevCodes|XkbKeyboardLayoutEngine::XkbKeyboardLayoutEngine|__alloc_token__Znam|operator new|StubKeyboardLayoutEngine::Lookup|keyboard_layout_engine_|StubInputController::SetCurrentLayoutByName|StubInputController$|ShouldShowInLauncher|MediaSystemAppDelegate|SampleSystemAppDelegate|HelpAppSystemAppDelegate|CameraSystemAppDelegate|ProjectorSystemWebAppDelegate|MallSystemAppDelegate/ { print }
     ' > "$SYM_CACHE" || true
 
     # ENVIRON instead of awk -v: -v would eat the backslashes in \(...\) — the
@@ -172,6 +172,17 @@ if [ -e "$ASH_ROOT/dist/chrome/chrome" ]; then
       SYM_PATTERN="$pattern" awk \
         '!found && $0 ~ ENVIRON["SYM_PATTERN"] { print "0x"$1; found = 1 }' \
         "$SYM_CACHE" || true
+    }
+
+    sym_end() { # <sym-regex> -> 0x... end VA, or empty
+      local pattern=$1 va size
+      va=$(sym_va "$pattern")
+      [ -n "$va" ] || return 1
+      size=$(SYM_PATTERN="$pattern" awk \
+        '!found && $0 ~ ENVIRON["SYM_PATTERN"] { print $2; found = 1 }' \
+        "$SYM_CACHE") || true
+      [ -n "$size" ] || return 1
+      printf '0x%x\n' $(( va + 0x$size ))
     }
 
     check_patch() { # <label> <sym-regex> <extra-offset> <expected-hex>
@@ -190,14 +201,21 @@ if [ -e "$ASH_ROOT/dist/chrome/chrome" ]; then
     check_patch "GetNativePixmapSupportType -> kX11Pixmap" \
       ' t ui::\(anonymous namespace\)::GetNativePixmapSupportType\(\)' \
       0 b802000000c3
-    # Patch 3: six NOPs over the `je` — Create+0xca, right after the
-    # call gl::IsFormatSupported. The offset mirrors the pin in
-    # build-chrome.sh and the bytes are its payload: both scripts get
-    # updated together, and catching that they drifted apart is exactly
-    # what verify is for.
-    check_patch "NativePixmapEGLX11Binding::Create -> BGRX check dropped" \
-      ' t ui::NativePixmapEGLX11Binding::Create\(' \
-      0xca 909090909090
+    # Patch 3: six NOPs over the `je` right after `call gl::IsFormatSupported`.
+    # Locate it the same way build-chrome.sh does: call+7, not a pinned
+    # Create+0xNN.
+    create_va=$(sym_va ' t ui::NativePixmapEGLX11Binding::Create\(')
+    create_end=$(sym_end ' t ui::NativePixmapEGLX11Binding::Create\(') || true
+    isformat_va=$(sym_va ' t gl::\(anonymous namespace\)::IsFormatSupported\(')
+    if [ -z "$create_va" ] || [ -z "$create_end" ] || [ -z "$isformat_va" ]; then
+      fail "NativePixmapEGLX11Binding::Create -> BGRX check dropped: symbol(s) not found"
+    elif ! create_call=$(find_unique_va find_call_va \
+           "$CHROME" "$create_va" "$create_end" "$isformat_va"); then
+      fail "NativePixmapEGLX11Binding::Create -> BGRX check dropped: no unique call to IsFormatSupported"
+    else
+      check_bytes_va "NativePixmapEGLX11Binding::Create -> BGRX check dropped" \
+        "$(( create_call + 7 ))" 909090909090
+    fi
 
     # --- GPU: exo dmabuf format table -------------------------------------
     pop_va=$(sym_va ' t gpu::gles2::PopulateMappableDrmFormatsForExo\(')
@@ -215,27 +233,67 @@ if [ -e "$ASH_ROOT/dist/chrome/chrome" ]; then
         check_bytes_va "exo dmabuf candidates (RGBX_8888 -> BGRX_8888)" \
           "$((sif_blob + 16))" 010000000b000000
       fi
-      # Both jne sites are function+0x81 / +0xd0; the patch turns each
-      # 2-byte jne into an unconditional 2-byte jmp with the same target.
-      check_bytes_va "exo dmabuf candidates (skip RGBA_F16)" \
-        "$((pop_va + 0x81))" eb13
-      check_bytes_va "exo dmabuf candidates (skip RGBA_1010102)" \
-        "$((pop_va + 0xd0))" eb13
+      # The two jne sites are anchored by the `lea` of the format they guard;
+      # the patch turns each 2-byte jne into an unconditional 2-byte jmp with
+      # the same target. Check the opcode at lea-2.
+      pop_end=$(sym_end ' t gpu::gles2::PopulateMappableDrmFormatsForExo\(') || true
+      f16_fmt_va=$(sym_va ' r viz::SinglePlaneFormat::kRGBA_F16$')
+      ab30_fmt_va=$(sym_va ' r viz::SinglePlaneFormat::kRGBA_1010102$')
+      if [ -z "$pop_end" ] || [ -z "$f16_fmt_va" ] || [ -z "$ab30_fmt_va" ]; then
+        fail "exo dmabuf candidates: symbol(s) for jne anchors not found"
+      else
+        if f16_lea=$(find_unique_va find_lea_to_va \
+             "$CHROME" "$pop_va" "$pop_end" "$f16_fmt_va"); then
+          check_bytes_va "exo dmabuf candidates (skip RGBA_F16)" \
+            "$(( f16_lea - 2 ))" eb
+        else
+          fail "exo dmabuf candidates (skip RGBA_F16): no unique lea to kRGBA_F16"
+        fi
+        if ab30_lea=$(find_unique_va find_lea_to_va \
+             "$CHROME" "$pop_va" "$pop_end" "$ab30_fmt_va"); then
+          check_bytes_va "exo dmabuf candidates (skip RGBA_1010102)" \
+            "$(( ab30_lea - 2 ))" eb
+        else
+          fail "exo dmabuf candidates (skip RGBA_1010102): no unique lea to kRGBA_1010102"
+        fi
+      fi
     fi
 
     # --- keyboard layout: real Xkb engine + forwarding thunk --------------
     ui_va=$(sym_va ' t ui::\(anonymous namespace\)::OzonePlatformX11::InitializeUI\(')
+    ui_end=$(sym_end ' t ui::\(anonymous namespace\)::OzonePlatformX11::InitializeUI\(') || true
     evdev_va=$(sym_va ' t ui::XkbEvdevCodes::XkbEvdevCodes\(\)')
     kbengine_va=$(sym_va ' t ui::XkbKeyboardLayoutEngine::XkbKeyboardLayoutEngine\(ui::XkbKeyCodeConverter const&\)')
-    if [ -z "$ui_va" ] || [ -z "$evdev_va" ] || [ -z "$kbengine_va" ]; then
+    alloc_va=$(sym_va ' T __alloc_token__Znam$')
+    [ -n "$alloc_va" ] ||
+      alloc_va=$(sym_va ' T operator new\[\]\(unsigned long\)$')
+    if [ -z "$ui_va" ] || [ -z "$ui_end" ] || [ -z "$evdev_va" ] ||
+       [ -z "$kbengine_va" ] || [ -z "$alloc_va" ]; then
       fail "keyboard layout patches: symbol(s) not found"
+    elif ! evdev_call=$(find_unique_va find_call_va \
+           "$CHROME" "$ui_va" "$ui_end" "$evdev_va"); then
+      # In dist/chrome the pristine engine ctor call has already been
+      # replaced. The payload itself calls XkbEvdevCodes at site+10, so use
+      # that surviving call to recover the same site.
+      fail "OzonePlatformX11::InitializeUI: no unique call to XkbEvdevCodes"
     else
-      check_bytes_va "OzonePlatformX11::InitializeUI (engine block alloc 0xd8)" \
-        "$((ui_va + 0x1af))" d8
-      engine_site=$(( ui_va + 0x1b8 ))
-      engine_expected="488db8c80000004989c6e8$(rel32_hex "$evdev_va" $((engine_site + 15)))4c89f7498db6c8000000e8$(rel32_hex "$kbengine_va" $((engine_site + 30)))4c8973204c89f7"
-      check_bytes_va "OzonePlatformX11::InitializeUI (real Xkb engine)" \
-        "$engine_site" "$engine_expected"
+      engine_site=$(( evdev_call - 10 ))
+      engine_alloc_call=""
+      while read -r call_va; do
+        [ -n "$call_va" ] || continue
+        if [ $(( call_va )) -lt $(( engine_site )) ]; then
+          engine_alloc_call=$call_va
+        fi
+      done < <(find_call_va "$CHROME" "$ui_va" "$ui_end" "$alloc_va")
+      if [ -z "$engine_alloc_call" ]; then
+        fail "OzonePlatformX11::InitializeUI: no allocation call before the engine ctor"
+      else
+        check_bytes_va "OzonePlatformX11::InitializeUI (engine block alloc 0xd8)" \
+          "$(( engine_alloc_call - 4 ))" d8000000
+        engine_expected="488db8c80000004989c6e8$(rel32_hex "$evdev_va" $((engine_site + 15)))4c89f7498db6c8000000e8$(rel32_hex "$kbengine_va" $((engine_site + 30)))4c897360"
+        check_bytes_va "OzonePlatformX11::InitializeUI (real Xkb engine)" \
+          "$engine_site" "$engine_expected"
+      fi
     fi
 
     lookup_va=$(sym_va ' t ui::StubKeyboardLayoutEngine::Lookup\(')

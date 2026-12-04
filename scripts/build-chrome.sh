@@ -100,6 +100,20 @@ sym_va() {
   printf '%s' "$out"
 }
 
+# End of a symbol (address + nm's size field). Used to bound objdump-based
+# instruction anchors so a look-alike in a neighbouring function cannot be
+# mistaken for the patch site.
+sym_end() {
+  local pattern=$1 mode=${2:-strict} va size
+  va=$(sym_va "$pattern" "$mode") || return 0
+  [ -n "$va" ] || return 0
+  size=$(SYM_PATTERN="$pattern" \
+         awk '$0 ~ ENVIRON["SYM_PATTERN"] && !found { print $2; found = 1 }' \
+         "$NM_CACHE")
+  [ -n "$size" ] || { fail_or_warn "$mode" "symbol has no size: $pattern"; return 0; }
+  printf '0x%x' $(( va + 0x$size ))
+}
+
 # Nearest symbol at or before <va> — one pass, best address wins, no sort.
 nearest_sym() { # <va> -> "name (+N bytes into it)"
   awk -v va="$1" 'BEGIN { best = -1 }
@@ -325,21 +339,29 @@ esac
 # the new bytes, the nearest symbol and the disassembly, so updating is
 # mechanical.
 
-# Site = Init+0x10: `jne <rel8>` — right after `cmpb $1,0x21(this)` — skips
-# the native display config; the patch makes that skip unconditional. The
-# prologue grew by 3 bytes on this snapshot (`and $1,%dl; mov %dl,0x20(this)`
-# before the compare), so the site moved from +0xd to +0x10; the expected
-# bytes themselves are unchanged. The rel8 is a within-function distance: no
-# symbol to derive it from, so it stays a pinned pristine byte (the fixed
-# `mov %rdi,%rbx; cmpb` behind it is pinned too). The payload's 5-byte jmp
-# replaces the 2-byte jne and must land on the same target, so its
-# displacement is computed from that one number (rel8 - 3): expected and
-# payload cannot drift apart.
-init_skip=$((0x47))  # jne displacement, pinned for the current snapshot
-patch_sym "DisplayConfigurator::Init (skip native display config)" \
-  ' display::DisplayConfigurator::Init\(std::__Cr::unique_ptr<display::NativeDisplayDelegate' \
-  "75$(le_hex "$init_skip" 1)4889fb80bf" \
-  "e9$(le_hex $(( init_skip - 3 )) 4)9090" 0x10
+# Site: the `jne <rel8>` right after `cmpb $1,0x21(this)` — it skips the
+# native display config, and the patch makes that skip unconditional. Anchor
+# it by the compare, not by Init+0xNN: the prologue has grown before (the
+# site moved from +0xd to +0x10) and the displacement is a within-function
+# distance with no symbol behind it. Read the pristine rel8, compute its
+# target, and emit the 5-byte jmp's rel32 from that target — no pinned skip
+# number to refresh.
+init_sym=' display::DisplayConfigurator::Init\(std::__Cr::unique_ptr<display::NativeDisplayDelegate'
+init_va=$(sym_va "$init_sym")
+init_end=$(sym_end "$init_sym")
+init_site=$(find_unique_va find_after_insn_va \
+  "$CHROME" "$init_va" "$init_end" 'cmpb.*0x21\(%rdi\)' 'jne') ||
+  die "DisplayConfigurator::Init: no unique jne after cmpb 0x21(%rdi)"
+init_off=$(va2off "$init_site") ||
+  die "DisplayConfigurator::Init: site VA 0x$(printf %x "$init_site") is not mapped"
+init_rel8=$(read_i8_at "$CHROME" "$(( init_off + 1 ))") ||
+  die "DisplayConfigurator::Init: cannot read the jne displacement"
+init_target=$(( init_site + 2 + init_rel8 ))
+init_jmp=$(( init_target - (init_site + 5) ))
+verify_and_patch "DisplayConfigurator::Init (skip native display config)" \
+  "$init_off" \
+  "75$(le_hex "$init_rel8" 1)4889fb80bf" \
+  "e9$(le_hex "$init_jmp" 4)9090"
 
 # WaylandDmabufFeedbackManager: the patch that used to live here zeroed the
 # version field at this+8 and skipped the gpu::Capabilities probe that fills
@@ -396,32 +418,10 @@ patch_sym "IsSystemBlurEnabled (always true, blur on any RAM)" \
 # one block, hand it to KeyboardLayoutEngineManager, and forward the input
 # controller's SetCurrentLayoutByName through a thunk to that engine.
 
-ui_va=$(sym_va ' t ui::\(anonymous namespace\)::OzonePlatformX11::InitializeUI\(')
+ui_sym=' t ui::\(anonymous namespace\)::OzonePlatformX11::InitializeUI\('
+ui_va=$(sym_va "$ui_sym")
+ui_end=$(sym_end "$ui_sym")
 
-# Both sites are symbol+constant, so they live here and move with the function
-# on a snapshot bump: the new[] immediate (+0x2a4) and the construction site
-# (+0x2ad) that follows it. They moved from +0x1af/+0x1b8 on this snapshot:
-# the engine is now stored in the 0x60 slot (was 0x20), and the surrounding
-# block grew by 0xf5 bytes.
-engine_alloc_site=$(( ui_va + 0x2a4 ))
-engine_site=$(( ui_va + 0x2ad ))
-
-# new[] size for the combined block: XkbKeyboardLayoutEngine (0xc8, same as
-# the DRM platform) + XkbEvdevCodes (0x10) = 0xd8, was 0x20 (the
-# StubKeyboardLayoutEngine allocation) and is 0x58 on this snapshot (the
-# X11KeyboardLayoutEngine allocation). Site: the immediate of
-# `mov $<size>,%edi` feeding that new[] call.
-patch_va "OzonePlatformX11::InitializeUI (engine block alloc 0xd8)" \
-  "$engine_alloc_site" "58" "d8"
-
-# Replace the keyboard engine construction with a real Xkb engine
-# (XkbEvdevCodes converter at +0xc8, then XkbKeyboardLayoutEngine) stored to
-# 0x60(%rbx), falling through into the existing `mov %r14,%rdi` +
-# SetKeyboardLayoutEngine call. The site must start where rax still holds the
-# fresh block and the 34 payload bytes must end exactly on that original
-# `mov %r14,%rdi` — InitializeUI+0x2ad here. Both call displacements are
-# derived from the constructor symbols, never pasted: a dumped blob goes
-# stale on every snapshot bump.
 evdev_va=$(sym_va ' t ui::XkbEvdevCodes::XkbEvdevCodes\(\)')
 kbengine_va=$(sym_va ' t ui::XkbKeyboardLayoutEngine::XkbKeyboardLayoutEngine\(ui::XkbKeyCodeConverter const&\)')
 # The pristine site calls whichever engine the platform currently builds:
@@ -431,6 +431,59 @@ kbengine_va=$(sym_va ' t ui::XkbKeyboardLayoutEngine::XkbKeyboardLayoutEngine\(u
 engine_ctor_va=$(sym_va ' t ui::X11KeyboardLayoutEngine::X11KeyboardLayoutEngine\(\)' soft)
 [ -n "$engine_ctor_va" ] ||
   engine_ctor_va=$(sym_va ' t ui::StubKeyboardLayoutEngine::StubKeyboardLayoutEngine\(')
+
+# Locate the construction site by its direct call to that constructor. The
+# two instructions before the call (`mov %rax,%r14; mov %rax,%rdi`) are part
+# of the pinned pristine bytes; the site itself is call-6, so a layout shift
+# no longer needs a new ui_va+0xNN constant.
+engine_call=$(find_unique_va find_call_va \
+  "$CHROME" "$ui_va" "$ui_end" "$engine_ctor_va") ||
+  die "OzonePlatformX11::InitializeUI: no unique call to the engine constructor"
+engine_site=$(( engine_call - 6 ))
+engine_site_off=$(va2off "$engine_site") ||
+  die "OzonePlatformX11::InitializeUI: engine site VA 0x$(printf %x "$engine_site") is not mapped"
+[ "$(read_hex_at "$CHROME" "$engine_site_off" 6)" = "4989c64889c7" ] ||
+  die "OzonePlatformX11::InitializeUI: unexpected instructions before the engine ctor call"
+
+# The combined block is allocated by the nearest allocator call before the
+# construction site. Patch the immediate of the `mov $<size>,%edi` feeding
+# it; the pristine size changes between snapshots (0x20/0x58), so read it
+# instead of pinning it. The target size stays 0xd8: XkbKeyboardLayoutEngine
+# (0xc8) + XkbEvdevCodes (0x10).
+alloc_va=$(sym_va ' T __alloc_token__Znam$' soft)
+[ -n "$alloc_va" ] ||
+  alloc_va=$(sym_va ' T operator new\[\]\(unsigned long\)$')
+engine_alloc_call=""
+while read -r call_va; do
+  [ -n "$call_va" ] || continue
+  if [ $(( call_va )) -lt $(( engine_site )) ]; then
+    engine_alloc_call=$call_va
+  fi
+done < <(find_call_va "$CHROME" "$ui_va" "$ui_end" "$alloc_va")
+[ -n "$engine_alloc_call" ] ||
+  die "OzonePlatformX11::InitializeUI: no allocation call before the engine ctor"
+engine_alloc_mov=$(( engine_alloc_call - 5 ))
+engine_alloc_mov_off=$(va2off "$engine_alloc_mov") ||
+  die "OzonePlatformX11::InitializeUI: allocation mov VA is not mapped"
+[ "$(read_hex_at "$CHROME" "$engine_alloc_mov_off" 1)" = "bf" ] ||
+  die "OzonePlatformX11::InitializeUI: allocation call is not fed by mov \$imm,%edi"
+engine_alloc_site=$(( engine_alloc_call - 4 ))
+engine_alloc_off=$(va2off "$engine_alloc_site") ||
+  die "OzonePlatformX11::InitializeUI: allocation immediate VA is not mapped"
+engine_alloc_expected=$(read_hex_at "$CHROME" "$engine_alloc_off" 4) ||
+  die "OzonePlatformX11::InitializeUI: cannot read the pristine allocation size"
+[ "${#engine_alloc_expected}" -eq 8 ] ||
+  die "OzonePlatformX11::InitializeUI: short pristine allocation size '$engine_alloc_expected'"
+patch_va "OzonePlatformX11::InitializeUI (engine block alloc 0xd8)" \
+  "$engine_alloc_site" "$engine_alloc_expected" "d8000000"
+
+# Replace the keyboard engine construction with a real Xkb engine
+# (XkbEvdevCodes converter at +0xc8, then XkbKeyboardLayoutEngine) stored to
+# 0x60(%rbx), falling through into the existing `mov %r14,%rdi` +
+# SetKeyboardLayoutEngine call. The site must start where rax still holds the
+# fresh block and the 34 payload bytes must end exactly on that original
+# `mov %r14,%rdi`. Both call displacements are derived from the constructor
+# symbols, never pasted: a dumped blob goes stale on every snapshot bump.
 # expected = the pristine bytes of the site, with its one address-dependent
 # field — the `call <engine> ctor` at site+6 — derived from the constructor
 # symbol instead of pasted: that rel32 moves on every snapshot bump even
@@ -536,19 +589,26 @@ patch_va "GetNativePixmapSupportType (kX11Pixmap)" \
 # 3) In NativePixmapEGLX11Binding::Create an inlined gl::IsFormatSupported
 #    rejects kBGRX_8888 ("je -> 'format is unsupported'" VLOG, silent in the
 #    release log). NOP the branch — the caller vetted the format in patch 1.
-#    Site: the `je` right after `call gl::IsFormatSupported` (Create+0xca
-#    here; it was +0x6e on the previous snapshot).
-#    expected = 0f 84 <rel32>: the displacement is a within-function
-#    distance to the VLOG block — no symbol to derive it from, so it stays a
-#    pinned number like the jnes below. The payload is 6 nops and does not
-#    depend on it; if a snapshot moves the target, refresh create_skip from
-#    the patch report and leave create_site alone unless the `je` itself
-#    moves.
-create_site=$((0xca))
-create_skip=$((0xce))
-patch_sym "NativePixmapEGLX11Binding::Create (drop BGRX check)" \
-  ' t ui::NativePixmapEGLX11Binding::Create\(' \
-  "0f84$(le_hex "$create_skip" 4)" "909090909090" "$create_site"
+#    Anchor by the direct call to gl::IsFormatSupported inside Create: the
+#    site is the `je` after `test %al,%al`, i.e. call+7. The branch
+#    displacement is irrelevant (6 NOPs overwrite it), so it is not pinned at
+#    all — a moved VLOG block no longer needs a create_skip refresh.
+create_sym=' t ui::NativePixmapEGLX11Binding::Create\('
+isformat_va=$(sym_va ' t gl::\(anonymous namespace\)::IsFormatSupported\(')
+create_va=$(sym_va "$create_sym")
+create_end=$(sym_end "$create_sym")
+create_call=$(find_unique_va find_call_va \
+  "$CHROME" "$create_va" "$create_end" "$isformat_va") ||
+  die "NativePixmapEGLX11Binding::Create: no unique call to gl::IsFormatSupported"
+create_call_off=$(va2off "$create_call") ||
+  die "NativePixmapEGLX11Binding::Create: call VA 0x$(printf %x "$create_call") is not mapped"
+[ "$(read_hex_at "$CHROME" "$(( create_call_off + 5 ))" 2)" = "84c0" ] ||
+  die "NativePixmapEGLX11Binding::Create: call IsFormatSupported is not followed by test %al,%al"
+create_site=$(( create_call + 7 ))
+create_off=$(va2off "$create_site") ||
+  die "NativePixmapEGLX11Binding::Create: site VA 0x$(printf %x "$create_site") is not mapped"
+verify_and_patch "NativePixmapEGLX11Binding::Create (drop BGRX check)" \
+  "$create_off" "0f84" "909090909090"
 
 # 4) exo must not advertise RGB-order dmabuf formats (AB24/XB24/AB30/AB4H).
 #    Ash imports every client dmabuf through the X11-pixmap path (patch 2),
@@ -580,18 +640,35 @@ patch_va "exo dmabuf candidates (RGBA_8888 -> BGRA_8888)" \
   "$(( sif_blob + 8 ))" "0100000000000000" "0100000002000000"
 patch_va "exo dmabuf candidates (RGBX_8888 -> BGRX_8888)" \
   "$(( sif_blob + 16 ))" "010000000a000000" "010000000b000000"
-# Both jne sites are function+0x81 / +0xd0. The patch swaps each 2-byte jne
-# for a 2-byte jmp with the SAME displacement (same length, same target), so
-# one pinned number per site feeds expected and payload — a layout drift is a
-# one-number fix and cannot leave the two sides pointing at different targets.
-f16_skip=$((0x13))   # jne displacement, pinned for the current snapshot
-ab30_skip=$((0x13))
-patch_va "exo dmabuf candidates (skip RGBA_F16)" \
-  "$(( pop_va + 0x81 ))" \
-  "75$(le_hex "$f16_skip" 1)" "eb$(le_hex "$f16_skip" 1)"
-patch_va "exo dmabuf candidates (skip RGBA_1010102)" \
-  "$(( pop_va + 0xd0 ))" \
-  "75$(le_hex "$ab30_skip" 1)" "eb$(le_hex "$ab30_skip" 1)"
+# Both jne sites guard the `lea` of a specific format. Anchor each branch by
+# that lea (the jne is the 2-byte instruction immediately before it), then
+# swap 75 -> eb while reusing the pristine rel8 from the binary. Same length,
+# same target, and no function+0xNN or skip constant to refresh.
+pop_end=$(sym_end ' t gpu::gles2::PopulateMappableDrmFormatsForExo\(')
+f16_fmt_va=$(sym_va ' r viz::SinglePlaneFormat::kRGBA_F16$')
+ab30_fmt_va=$(sym_va ' r viz::SinglePlaneFormat::kRGBA_1010102$')
+f16_lea=$(find_unique_va find_lea_to_va \
+  "$CHROME" "$pop_va" "$pop_end" "$f16_fmt_va") ||
+  die "exo dmabuf candidates: no unique lea to kRGBA_F16"
+ab30_lea=$(find_unique_va find_lea_to_va \
+  "$CHROME" "$pop_va" "$pop_end" "$ab30_fmt_va") ||
+  die "exo dmabuf candidates: no unique lea to kRGBA_1010102"
+f16_site=$(( f16_lea - 2 ))
+ab30_site=$(( ab30_lea - 2 ))
+f16_off=$(va2off "$f16_site") ||
+  die "exo dmabuf candidates: RGBA_F16 branch VA is not mapped"
+ab30_off=$(va2off "$ab30_site") ||
+  die "exo dmabuf candidates: RGBA_1010102 branch VA is not mapped"
+f16_rel8=$(read_i8_at "$CHROME" "$(( f16_off + 1 ))") ||
+  die "exo dmabuf candidates: cannot read the RGBA_F16 jne displacement"
+ab30_rel8=$(read_i8_at "$CHROME" "$(( ab30_off + 1 ))") ||
+  die "exo dmabuf candidates: cannot read the RGBA_1010102 jne displacement"
+verify_and_patch "exo dmabuf candidates (skip RGBA_F16)" \
+  "$f16_off" \
+  "75$(le_hex "$f16_rel8" 1)" "eb$(le_hex "$f16_rel8" 1)"
+verify_and_patch "exo dmabuf candidates (skip RGBA_1010102)" \
+  "$ab30_off" \
+  "75$(le_hex "$ab30_rel8" 1)" "eb$(le_hex "$ab30_rel8" 1)"
 
 # --- libminigbm shim (Mesa stand-in) ---------------------------------------
 # Chrome is built against ChromeOS' minigbm, whose usage bits and import type

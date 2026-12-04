@@ -16,12 +16,12 @@ REV="$(tr -d '[:space:]' < "$ASH_ROOT/chromeos-bin/REVISION")"
 
 URL="https://commondatastorage.googleapis.com/chromium-browser-snapshots/Linux_ChromiumOS_Full/$REV/chrome-chromeos.zip"
 
-# Integrity pins for snapshot 1760216 (x86_64).
+# Integrity pins for snapshot 1762727 (x86_64).
 #   size/md5  — Google Cloud Storage object metadata (authoritative)
 #   sha256    — computed from the downloaded bytes (cross-checks the md5)
-EXPECTED_SIZE=322556693
-EXPECTED_MD5=57e56a5c5fa6cb78e158b5a61bb87591
-EXPECTED_SHA256=2273f7c270eaa7acbe4dcbd4c534355763bf442836c264e45efad743e9f29131
+EXPECTED_SIZE=322798947
+EXPECTED_MD5=1a1628956f5740629bc03797d059fb65
+EXPECTED_SHA256=2cd2b50186810bb763c33599462202caba550ba12073c1b3d4340a71d0c2ba73
 
 STAGE="$ASH_ROOT/chromeos-bin/.stage"
 TARGET="$ASH_ROOT/chromeos-bin/chrome"
