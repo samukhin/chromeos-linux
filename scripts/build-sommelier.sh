@@ -8,7 +8,7 @@ set -euo pipefail
 
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
-REV=441a1c98fc925856a0baa903018b84d71e97458a
+REV=8d5f785a8ed741d7033d2790bbc744478179299b
 URL="https://chromium.googlesource.com/chromiumos/platform2/+archive/$REV/vm_tools/sommelier.tar.gz"
 # sha256 of the *unpacked tree*, not of the tarball. googlesource's +archive/
 # endpoint regenerates the tar on every request: the bytes and size differ each
